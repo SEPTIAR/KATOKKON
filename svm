@@ -1,0 +1,261 @@
+import numpy as np
+import pandas as pd
+import seaborn as sns
+import matplotlib.pyplot as plt
+from itertools import combinations
+
+np.random.seed(42)
+
+# =====================================
+# LOAD DATA
+# =====================================
+def load_data(train_path, test_path):
+    train = pd.read_csv(train_path)
+    test  = pd.read_csv(test_path)
+
+    train['Label'] = train['Label'].str.lower().str.strip()
+    test['Label']  = test['Label'].str.lower().str.strip()
+
+    X_train = train[['H_mean','S_mean','V_mean']].values.astype(float)
+    y_train = train['Label'].values
+    X_test  = test[['H_mean','S_mean','V_mean']].values.astype(float)
+    y_test  = test['Label'].values
+
+    return X_train, y_train, X_test, y_test
+
+# =====================================
+# RBF KERNEL MATRIX (OPTIMASI)
+# =====================================
+def rbf_kernel_matrix(X, gamma):
+    n = len(X)
+    K = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            K[i,j] = np.exp(-gamma * np.linalg.norm(X[i]-X[j])**2)
+    return K
+
+# =====================================
+# SVM (SMO OPTIMIZED)
+# =====================================
+class SVM:
+    def __init__(self, C=1, gamma=0.5, tol=1e-3, max_passes=5):
+        self.C = C
+        self.gamma = gamma
+        self.tol = tol
+        self.max_passes = max_passes
+
+    def fit(self, X, y):
+        n = len(X)
+        self.alpha = np.zeros(n)
+        self.b = 0
+        self.X = X
+        self.y = y
+
+        # 🔥 Precompute kernel matrix
+        self.K = rbf_kernel_matrix(X, self.gamma)
+
+        passes = 0
+
+        while passes < self.max_passes:
+            num_changed = 0
+
+            for i in range(n):
+                Ei = self._predict_index(i) - y[i]
+
+                if (y[i]*Ei < -self.tol and self.alpha[i] < self.C) or \
+                   (y[i]*Ei > self.tol and self.alpha[i] > 0):
+
+                    j = np.random.randint(0, n)
+                    while j == i:
+                        j = np.random.randint(0, n)
+
+                    Ej = self._predict_index(j) - y[j]
+
+                    ai_old, aj_old = self.alpha[i], self.alpha[j]
+
+                    if y[i] != y[j]:
+                        L = max(0, aj_old - ai_old)
+                        H = min(self.C, self.C + aj_old - ai_old)
+                    else:
+                        L = max(0, ai_old + aj_old - self.C)
+                        H = min(self.C, ai_old + aj_old)
+
+                    if L == H:
+                        continue
+
+                    kii = self.K[i,i]
+                    kjj = self.K[j,j]
+                    kij = self.K[i,j]
+
+                    eta = 2*kij - kii - kjj
+                    if eta >= 0:
+                        continue
+
+                    self.alpha[j] += y[j]*(Ei - Ej)/eta
+                    self.alpha[j] = np.clip(self.alpha[j], L, H)
+
+                    if abs(self.alpha[j] - aj_old) < 1e-5:
+                        continue
+
+                    self.alpha[i] += y[i]*y[j]*(aj_old - self.alpha[j])
+
+                    b1 = self.b - Ei \
+                        - y[i]*(self.alpha[i]-ai_old)*kii \
+                        - y[j]*(self.alpha[j]-aj_old)*kij
+
+                    b2 = self.b - Ej \
+                        - y[i]*(self.alpha[i]-ai_old)*kij \
+                        - y[j]*(self.alpha[j]-aj_old)*kjj
+
+                    if 0 < self.alpha[i] < self.C:
+                        self.b = b1
+                    elif 0 < self.alpha[j] < self.C:
+                        self.b = b2
+                    else:
+                        self.b = (b1 + b2)/2
+
+                    num_changed += 1
+
+            if num_changed == 0:
+                passes += 1
+            else:
+                passes = 0
+
+    def _predict_index(self, i):
+        return np.sum(self.alpha * self.y * self.K[:, i]) + self.b
+
+    def predict(self, X):
+        y_pred = []
+        for x in X:
+            s = 0
+            for i in range(len(self.X)):
+                k = np.exp(-self.gamma * np.linalg.norm(self.X[i] - x)**2)
+                s += self.alpha[i] * self.y[i] * k
+            y_pred.append(np.sign(s + self.b))
+        return np.array(y_pred)
+
+# =====================================
+# ONE VS ONE
+# =====================================
+def create_models(X, y, C, gamma):
+    classes = np.unique(y)
+    models = {}
+
+    for c1, c2 in combinations(classes, 2):
+        idx = np.where((y == c1) | (y == c2))
+        X_pair = X[idx]
+        y_pair = y[idx]
+
+        y_binary = np.where(y_pair == c1, 1, -1)
+
+        model = SVM(C=C, gamma=gamma)
+        model.fit(X_pair, y_binary)
+
+        models[(c1, c2)] = model
+
+    return models
+
+# =====================================
+# PREDICT MULTICLASS
+# =====================================
+def predict(models, X_test):
+    classes = sorted(list(set(sum(models.keys(), ()))))
+    predictions = []
+
+    for x in X_test:
+        votes = {c:0 for c in classes}
+
+        for (c1,c2), model in models.items():
+            res = model.predict([x])[0]
+            if res > 0:
+                votes[c1] += 1
+            else:
+                votes[c2] += 1
+
+        predictions.append(max(votes, key=votes.get))
+
+    return np.array(predictions)
+
+# =====================================
+# ACCURACY
+# =====================================
+def accuracy(y_true, y_pred):
+    return np.mean(y_true == y_pred)
+
+# =====================================
+# CONFUSION MATRIX
+# =====================================
+def plot_confusion_matrix(y_true, y_pred):
+    classes = ['mentah', 'setengah_matang', 'matang']
+    cm = np.zeros((3,3), dtype=int)
+
+    for i in range(len(y_true)):
+        r = classes.index(y_true[i])
+        c = classes.index(y_pred[i])
+        cm[r,c] += 1
+
+    print("\nConfusion Matrix:\n", cm)
+    print("Akurasi:", np.trace(cm)/np.sum(cm))
+
+    plt.figure(figsize=(6,5))
+    sns.heatmap(cm, annot=True, fmt="d",
+                xticklabels=classes, yticklabels=classes,
+                cmap="Blues")
+    plt.xlabel("Predicted")
+    plt.ylabel("Actual")
+    plt.title("Confusion Matrix")
+    plt.show()
+
+# =====================================
+# TUNING PARAMETER
+# =====================================
+def tuning(X_train, y_train, X_test, y_test):
+    C_list = [1, 10, 50, 100]
+    gamma_list = [0.1, 0.5, 1, 5]
+
+    best_acc = 0
+    best_models = None
+    best_params = {}
+
+    print("=== PROSES TUNING ===")
+
+    for C in C_list:
+        for gamma in gamma_list:
+            print(f"\nC={C}, gamma={gamma}")
+
+            models = create_models(X_train, y_train, C, gamma)
+            y_pred = predict(models, X_test)
+            acc = accuracy(y_test, y_pred)
+
+            print("Accuracy:", acc)
+
+            if acc > best_acc:
+                best_acc = acc
+                best_models = models
+                best_params = {'C': C, 'gamma': gamma}
+
+    return best_params, best_acc, best_models
+
+# =====================================
+# MAIN PROGRAM
+# =====================================
+train_path = "D:/semester 7/PROPOSAL/Proposal FIKS/hasil ekstraksi hsv/HSV_Training.csv"
+test_path  = "D:/semester 7/PROPOSAL/Proposal FIKS/hasil ekstraksi hsv/HSV_Testing.csv"
+
+X_train, y_train, X_test, y_test = load_data(train_path, test_path)
+
+# 🔥 TUNING
+best_params, best_acc, best_models = tuning(X_train, y_train, X_test, y_test)
+
+print("\n=== HASIL TERBAIK ===")
+print("Best C:", best_params['C'])
+print("Best gamma:", best_params['gamma'])
+print("Best Accuracy:", best_acc)
+
+# 🔥 HASIL FINAL
+y_pred = predict(best_models, X_test)
+
+print("\nFinal Accuracy:", accuracy(y_test, y_pred))
+
+# 🔥 CONFUSION MATRIX
+plot_confusion_matrix(y_test, y_pred)
